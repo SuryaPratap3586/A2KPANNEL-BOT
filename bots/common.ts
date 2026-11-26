@@ -1,6 +1,7 @@
 import https from "https";
 import { Context, Middleware } from "telegraf";
 import { RateLimiter } from "../src/lib/security";
+import { tr } from "../src/lib/i18n";
 
 const limiter = new RateLimiter(30, 60_000); // 30 msgs/min per user
 export const rateLimit: Middleware<Context> = async (ctx, next) => {
@@ -8,6 +9,19 @@ export const rateLimit: Middleware<Context> = async (ctx, next) => {
   if (!id) return;
   if (!limiter.allow(String(id))) return; // silently drop floods
   return next();
+};
+
+// Telegram re-sends an update when the answer was slow; the same update is handled only once (last 2,000 update ids).
+// One list per bot: each bot has its own update numbers.
+export const once = (): Middleware<Context> => {
+  const seen = new Set<number>();
+  return async (ctx, next) => {
+    const u = ctx.update.update_id;
+    if (seen.has(u)) return;
+    seen.add(u);
+    if (seen.size > 2000) seen.delete(seen.values().next().value as number);
+    return next();
+  };
 };
 
 // Only private chats are served (no groups/channels).
@@ -121,3 +135,7 @@ export const withTimeout = <T>(p: Promise<T>, ms = 25_000): Promise<T> =>
       p.finally(() => clearTimeout(t)).catch(() => {});
     }),
   ]);
+
+/** Shown to users when something unexpected fails (database down, Telegram or provider error). Both languages, because the
+ *  user's language is stored in the database, which may be the part that is down. The technical reason goes to the log only. */
+export const MAINTENANCE = `${tr("EN", "maintenance")}\n\n${tr("HI", "maintenance")}`;

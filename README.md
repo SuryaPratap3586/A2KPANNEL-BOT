@@ -36,7 +36,7 @@ Flow: **Admin → Agent bot → (one-time link) → Blogger bot → Admin modera
 - Only completed videos count: their **eligible views** and **payment** enter the balance. Videos still tracking never enter a balance or a payment request.
 - Admin Panel (Videos) and the Mini App show for every video: submission time, approval time, tracking start, tracking end, status, eligible views and payment (payment for agents and admins).
 - **Actual views are fetched twice per video:** (1) **starting views** right after approval (Approve button; retried by the cron for 6 hours if it failed), (2) **final views** at the first hourly cron run after its 168 hours end; then the video is frozen. The Videos page shows them as **Actual views** (starting, final, gained = final - starting). Fetched views are information only: **they never create a payment.**
-- Cron: call `GET /api/cron/fetch-views` (header `Authorization: Bearer $CRON_SECRET`) **every hour**, so each final fetch happens within an hour of the end. If the final fetch fails for 24 hours the video is frozen and the admin types the views. The same call deletes day-wise stats and repost records older than **14 days** and audit logs older than 3 days (videos and earnings are kept, balances never change).
+- Cron: call `GET /api/cron/fetch-views` (header `Authorization: Bearer $CRON_SECRET`) **every hour**, so each final fetch happens within an hour of the end. If the final fetch fails for 24 hours the video is frozen and the admin types the views. The same call deletes day-wise stats and repost records older than **14 days** and audit logs older than 3 days (money / security logs: 90 days) (videos and earnings are kept, balances never change).
 - **Payable views (the only source of payment):** after the 168 hours the admin enters the payable views on Videos → Completed (the field is pre-filled with the gained views; nothing is paid until **Save**). Payment = payable views / 1,000,000 x rate. Payable views cannot be entered while a video is still tracking. They can be changed later; only the difference is added or removed (no double counting). Until they are entered the video shows "not entered yet: no payment" (and in the agent app "Payable views not entered by admin yet").
 - **Actual views** = fetched from the platform. **Payable views** = entered by the admin, what the blogger is paid on.
 - Moving an existing database to the 168-hour rule: `npm run db:retrack` (changes only videos that are still tracking; completed videos and paid money are not touched).
@@ -48,7 +48,34 @@ Flow: **Admin → Agent bot → (one-time link) → Blogger bot → Admin modera
 
 - A completed video stays on **Videos → Completed** for **3 days** after its tracking end, then it is in **Videos → Archive** (decided by the clock; the hourly cron also saves the archive date in `archivedAt`).
 - Nothing is deleted automatically. In the Archive every card still shows submission / approval / tracking-end / archive dates, initial, 7-day and payable views and the payment; payable views can still be corrected.
-- **Delete** (super admin, tick the box): the video disappears from the panel and the apps (`deletedAt` is set). Its earnings stay in the blogger's balance and payments are not changed, so no money moves. The link stays blocked as a duplicate.
+- Archive filters: views fetched successfully · views not fetched · fetch failed · payable views entered · payable views not entered.
+
+## Deleting videos (super admin)
+
+- **Tracking, Completed, Archive and Rejected** tabs: tick videos → **Delete selected**, or **Delete all** (everything in the tab / filter, not only the page). A dialog asks you to type `DELETE`. Each card also has its own **Delete** button (asks first). Pending videos cannot be bulk deleted.
+- Deleting is **permanent** for the video row, but **never touches money**. In the same database transaction each video's earnings, payable / fetched views, dates and status are written to `VideoLedger`, and its earnings history (`ViewHistory`) is kept and only unlinked. Balances count `VideoLedger` exactly like the video (approved and 7 days over), so balances, withdrawals, payments, adjustments and agent bonuses do not change. The link stays blocked as a duplicate.
+- Videos hidden by the old archive "Delete" (`deletedAt`) are removed by **Archive → Delete all**.
+
+## Rejecting videos
+
+- Pending: **Reject** opens a dialog with common reasons or your own (required). Tracking / Completed: **Reject** is shown only while the video has no earnings (to reject a paid video, set its payable views to 0 first), so a rejection never takes money away.
+- Saved: reason, time (`rejectedAt`) and admin (`rejectedBy`). Shown on the Rejected tab, in the Mini App, in the bot (**📋 My videos**) and in the Telegram message to the blogger; logged as `VIDEO_REJECTED` with the reason.
+
+## Audit logs
+
+- Filters: date range (IST days), admin, module, action; 50 per page.
+- Delete one, the ticked ones, or **Delete all** (of the filter; type `DELETE`). **Protected** 🔒 logs cannot be deleted by hand: payments, adjustments, agent payouts, rates / plans / bonuses, manual payable views, video deletions, logins, admin and password changes, log deletions. Deleting logs never changes other data.
+- Cron: ordinary logs are kept 3 days, protected logs 90 days.
+
+## Errors and maintenance
+
+- Bots: any unexpected error (database down, Telegram or provider error) answers with the maintenance message in English and Hindi; details go to the server log only. Normal checks (wrong link, Mon-Fri rule, duplicate…) keep their own messages.
+- Mini App: if the server cannot be reached or fails, it shows the maintenance screen and retries every 15 s, then returns to normal by itself. Other pages show a maintenance page that retries by itself. No stack traces, database errors or keys are shown.
+- Bots ignore a Telegram update they already handled (Telegram re-sends slow ones). Two copies of the same bot cannot both run: Telegram refuses the second (409), and the bot log says so.
+
+## Agents and bloggers: suspend / activate
+
+- Agents and Bloggers pages: **Suspend** (asks first) / **Activate**, with an Active / Suspended badge. Suspending only changes the status: records, videos, earnings and payments stay. Suspended users cannot use the bot or the Mini App (the agent bot notices within 30 s); after **Activate** they continue without registering again.
 
 ## Broadcast
 
@@ -103,7 +130,7 @@ npm run bots                # starts both Telegram bots (separate process)
 
 ### Deploying an update
 
-1. `npm run db:push` against the production `DATABASE_URL` **before** the new code goes live. Schema changes in this version only add columns (`Video.archivedAt`, `Video.deletedAt`) and an index, so existing data stays as it is. If Prisma warns that data would be lost, stop and check.
+1. `npm run db:push` against the production `DATABASE_URL` **before** the new code goes live. Schema changes only add things: columns `Video.archivedAt`, `Video.deletedAt`, `Video.rejectedAt`, `Video.rejectedBy`, `ViewHistory.deletedVideoId`, the table `VideoLedger` and indexes; `ViewHistory.videoId` becomes optional. Existing data stays as it is. If Prisma warns that data would be lost, stop and check.
 2. `npm run db:retrack` once if the database still has videos from before the 168-hour rule.
 3. Deploy the web app (`npm run build` runs `prisma generate` first), then **restart the bots** (`npm run bots`): the bots are a separate process and keep running old code until restarted.
 4. Check the cron is configured and hourly; it does the final fetches and saves archive dates.

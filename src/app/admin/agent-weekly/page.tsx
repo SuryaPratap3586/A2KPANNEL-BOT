@@ -22,15 +22,25 @@ const tone: Record<string, string> = {
 export default async function AgentWeekly({
   searchParams,
 }: {
-  searchParams: { msg?: string };
+  searchParams: { msg?: string; agent?: string; week?: string };
 }) {
   await pageSuper();
+  // filters (dropdowns): one agent and / or one week (Monday 00:00 IST). They only choose what is shown; amounts are the same.
+  const agentF = searchParams.agent ?? "";
+  const thisWeek = weekStartIST().getTime();
+  const weekOpts = Array.from({ length: 12 }, (_, i) => thisWeek - i * 7 * DAY);
+  const weekF = weekOpts.includes(Number(searchParams.week)) ? Number(searchParams.week) : 0;
   await creditEligible();
   const need = await minVideos();
 
-  const [agents, pay, adj] = await Promise.all([
+  const [allAgents, agents, pay, adj] = await Promise.all([
     db.agent.findMany({
       where: { status: { not: "DELETED" } },
+      select: { id: true, name: true },
+      orderBy: { name: "asc" },
+    }),
+    db.agent.findMany({
+      where: { status: { not: "DELETED" }, ...(agentF ? { id: agentF } : {}) },
       orderBy: { createdAt: "desc" },
       take: 100,
       include: {
@@ -99,6 +109,7 @@ export default async function AgentWeekly({
       byWeek.set(k, [...(byWeek.get(k) ?? []), b]);
     }
     const weeks = [...byWeek.entries()]
+      .filter(([k]) => !weekF || k === weekF)
       .sort((x, y) => y[0] - x[0])
       .slice(0, 12)
       .map(([k, bs]) => {
@@ -143,9 +154,39 @@ export default async function AgentWeekly({
         <b>Create payment</b>, then mark it Complete on the Payments page after
         you pay.
       </p>
+      <form className="card !p-3 grid grid-cols-2 gap-2 sm:grid-cols-[1fr_1fr_auto] items-end text-xs">
+        <label>
+          Agent
+          <select name="agent" defaultValue={agentF} className="inp !py-1 w-full">
+            <option value="">All agents</option>
+            {allAgents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Week
+          <select name="week" defaultValue={weekF || ""} className="inp !py-1 w-full">
+            <option value="">Last 12 weeks</option>
+            {weekOpts.map((w) => (
+              <option key={w} value={w}>
+                {day(new Date(w))} to {day(new Date(w + 6 * DAY))}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="col-span-2 sm:col-span-1 flex gap-1">
+          <button className="btn flex-1 !py-1">Show</button>
+          <a href="/admin/agent-weekly" className="btn !bg-slate-200 !text-slate-800 !py-1">
+            Reset
+          </a>
+        </div>
+      </form>
 
       {rows.map((r) => (
-        <div key={r.a.id} className="card space-y-2">
+        <div key={r.a.id} className="card !p-3 space-y-2 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="font-medium">
               {r.a.name} <PlanBadge code={r.a.plan?.code} />{" "}
@@ -153,7 +194,7 @@ export default async function AgentWeekly({
                 · {r.a.bloggers.length} bloggers in total
               </span>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
               <span>
                 Due now: <b>₹{inr(r.due)}</b>{" "}
                 <span className="text-xs text-slate-500">
@@ -171,7 +212,33 @@ export default async function AgentWeekly({
               )}
             </div>
           </div>
-          <table>
+          {/* phones: one small card per week */}
+          <div className="md:hidden space-y-1.5">
+            {r.weeks.map((w) => (
+              <div key={+w.start} className="rounded-md bg-slate-50 px-2 py-1.5 text-xs">
+                <div className="flex justify-between gap-2 font-medium">
+                  <span>
+                    {day(w.start)} to {day(new Date(+w.start + 6 * DAY))}
+                  </span>
+                  <span>{w.bs.length} added</span>
+                </div>
+                <div className="flex flex-wrap gap-x-3">
+                  <span className="text-green-700">Paid {w.paidB.length} (₹{inr(w.paidAmt)})</span>
+                  <span className="text-amber-700">Pending {w.pendB.length} (₹{inr(w.pendAmt)})</span>
+                  <span className="text-slate-500">Not eligible {w.waitB.length}</span>
+                </div>
+                <details>
+                  <summary className="underline cursor-pointer">Names</summary>
+                  {w.bs.map((b) => (
+                    <div key={b.id}>
+                      <span className={tone[w.st(b)]}>{w.st(b)}</span> · {b.name} · ₹{inr(Number(b.agentBonus))}
+                    </div>
+                  ))}
+                </details>
+              </div>
+            ))}
+          </div>
+          <table className="hidden md:table">
             <thead>
               <tr>
                 <th>Week</th>
@@ -240,7 +307,7 @@ export default async function AgentWeekly({
             </tbody>
           </table>
           {!r.weeks.length && (
-            <p className="text-sm text-slate-500">No bloggers added yet.</p>
+            <p className="text-sm text-slate-500">{weekF ? "No bloggers added in this week." : "No bloggers added yet."}</p>
           )}
         </div>
       ))}

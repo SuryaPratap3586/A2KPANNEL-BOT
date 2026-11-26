@@ -29,8 +29,19 @@ const Body = z.discriminatedUnion("action", [
   z.object({ action: z.literal("newLink") }),
 ]);
 
-/** One endpoint for the whole Mini App. Every call re-verifies Telegram's signed initData (HMAC) - no cookies, no trust in the client. */
+/** Unexpected failures (database down, provider error, bug) never reach the user as technical text: the app gets
+ *  "maintenance" (503) and shows the maintenance screen, which retries by itself. The reason is logged for developers only. */
 export async function POST(req: Request) {
+  try {
+    return await handle(req);
+  } catch (e: any) {
+    console.error("webapp API failed:", e?.code ?? e?.name ?? "error", String(e?.message ?? "").slice(0, 200));
+    return NextResponse.json({ error: "maintenance" }, { status: 503 });
+  }
+}
+
+/** One endpoint for the whole Mini App. Every call re-verifies Telegram's signed initData (HMAC) - no cookies, no trust in the client. */
+async function handle(req: Request) {
   const json = await req.json().catch(() => null);
   const initData =
     typeof json?.initData === "string" && json.initData.length < 4096

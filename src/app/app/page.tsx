@@ -1,6 +1,6 @@
 "use client";
 import Script from "next/script";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Lang, tr, Key, DICT } from "@/lib/i18n";
 import { istDateTime } from "@/lib/week";
 import {
@@ -184,10 +184,18 @@ export default function MiniApp() {
   const [msg, setMsg] = useState("");
   const [link, setLink] = useState("");
   const [err, setErr] = useState("");
+  const [maint, setMaint] = useState(false); // server unreachable / unexpected error: maintenance screen, retried every 15 s
   const [busy, setBusy] = useState(false); // a request is running: buttons are disabled (no double taps) and "Loading…" is shown
   const last = useRef(0); // time of the last fresh data: switching tabs within 30 s reuses it instead of asking the server again
   const lang: Lang = d?.lang ?? "EN";
   const t = (k: Key, v?: Record<string, string | number>) => tr(lang, k, v);
+  // maintenance: ask again every 15 s; the screen disappears by itself as soon as the server answers normally
+  useEffect(() => {
+    if (!maint) return;
+    const id = setInterval(() => void request({ action: "me" }), 15_000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [maint]);
 
   async function call(body: Record<string, unknown>) {
     setBusy(true);
@@ -199,12 +207,23 @@ export default function MiniApp() {
   }
   async function request(body: Record<string, unknown>) {
     const tg = (window as any).Telegram?.WebApp;
-    const r = await fetch("/api/webapp", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ initData: tg?.initData ?? "", ...body }),
-    });
+    let r: Response;
+    try {
+      r = await fetch("/api/webapp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ initData: tg?.initData ?? "", ...body }),
+      });
+    } catch {
+      r = new Response(null, { status: 503 }); // offline / server not reachable
+    }
     const j = await r.json().catch(() => ({}));
+    // server down or unexpected error (never a validation error): maintenance screen, no technical text
+    if (r.status >= 500 || j.error === "maintenance") {
+      setMaint(true);
+      return false;
+    }
+    setMaint(false);
     if (r.status === 403 && j.error === "access denied") {
       setErr(
         "⛔ Access denied. This Telegram account is registered as an agent.",
@@ -321,8 +340,15 @@ export default function MiniApp() {
         src="https://telegram.org/js/telegram-web-app.js"
         onReady={boot}
       />
+      {maint && (
+        <div style={{ textAlign: "center", padding: "32px 12px" }}>
+          <div style={{ fontSize: 40 }}>🛠</div>
+          <p style={{ lineHeight: 1.5 }}>{t("maintenance").replace(/^🛠 /, "")}</p>
+          <p style={{ fontSize: 12, opacity: 0.6 }}>{t("retrying")}</p>
+        </div>
+      )}
       {err && <p style={{ color: "#c53030" }}>{err}</p>}
-      {!d && !err && <p style={{ opacity: 0.6 }}>⏳ {t("loading")}</p>}
+      {!d && !err && !maint && <p style={{ opacity: 0.6 }}>⏳ {t("loading")}</p>}
       {d && (
         <fieldset
           disabled={busy}

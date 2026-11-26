@@ -103,6 +103,9 @@ const EN = {
   tlEnds: "7 days end",
   tlEnded: "7 days ended",
   myVideos: "📋 My videos",
+  maintenance:
+    "🛠 Our development team is working on it. The system is temporarily under maintenance. Please try again shortly.",
+  retrying: "Trying again automatically…",
   noVideos: "No videos yet. Send the video link with your @username to submit one.",
   ts_PENDING_APPROVAL: "Pending Approval",
   ts_TRACKING: "Tracking in Progress",
@@ -243,6 +246,9 @@ const HI: typeof EN = {
   tlEnds: "7 दिन खत्म होंगे",
   tlEnded: "7 दिन खत्म",
   myVideos: "📋 मेरे वीडियो",
+  maintenance:
+    "🛠 हमारी डेवलपमेंट टीम इस पर काम कर रही है। सिस्टम अभी कुछ समय के लिए मेंटेनेंस में है। कृपया थोड़ी देर बाद फिर कोशिश करें।",
+  retrying: "अपने-आप फिर कोशिश हो रही है…",
   noVideos: "अभी कोई वीडियो नहीं। सबमिट करने के लिए वीडियो लिंक और अपना @username भेजें।",
   ts_PENDING_APPROVAL: "अप्रूवल बाकी",
   ts_TRACKING: "ट्रैकिंग चल रही है",

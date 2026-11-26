@@ -106,6 +106,7 @@ model Blogger {
   withdrawals     Withdrawal[]
   adjustments     Adjustment[]
   reposts         Repost[]
+  ledger          VideoLedger[]
 
   @@index([agentId, status])
 }
@@ -124,6 +125,7 @@ model SocialAccount {
 
   @@unique([bloggerId, platform, url])
   @@index([platform, ref])
+  @@index([status, createdAt])
 }
 
 model Video {
@@ -134,6 +136,8 @@ model Video {
   url           String         @unique // duplicate protection
   status        Review         @default(PENDING)
   rejectReason  String?
+  rejectedAt    DateTime? // when it was rejected
+  rejectedBy    String? // email of the admin who rejected it
   reviewedById  String? // which admin approved / rejected
   reviewedBy    Admin?         @relation(fields: [reviewedById], references: [id])
   reviewedAt    DateTime?
@@ -175,17 +179,18 @@ model Video {
 }
 
 model ViewHistory {
-  id        String   @id @default(cuid())
-  videoId   String
-  video     Video    @relation(fields: [videoId], references: [id])
-  views     Int
-  rate      Decimal  @db.Decimal(10, 2) // Rs per million snapshot => old earnings never change
-  earned    Decimal  @db.Decimal(14, 2)
-  source    String // AUTO (cron) | FETCH (admin pressed fetch) | MANUAL (admin typed)
-  delta     Int      @default(0) // views added (+) or corrected (-) by this change
-  actorId   String?
-  actor     Admin?   @relation(fields: [actorId], references: [id])
-  createdAt DateTime @default(now())
+  id             String   @id @default(cuid())
+  videoId        String? // empty once the video was permanently deleted (the row itself is kept: it is the money history)
+  video          Video?   @relation(fields: [videoId], references: [id], onDelete: SetNull)
+  deletedVideoId String? // id of the deleted video (= VideoLedger.videoId)
+  views          Int
+  rate           Decimal  @db.Decimal(10, 2) // Rs per million snapshot => old earnings never change
+  earned         Decimal  @db.Decimal(14, 2)
+  source         String // AUTO (cron) | FETCH (admin pressed fetch) | MANUAL (admin typed)
+  delta          Int      @default(0) // views added (+) or corrected (-) by this change
+  actorId        String?
+  actor          Admin?   @relation(fields: [actorId], references: [id])
+  createdAt      DateTime @default(now())
 
   @@index([videoId])
   @@index([actorId, createdAt])
@@ -244,6 +249,34 @@ model AuditLog {
   createdAt DateTime @default(now())
 
   @@index([createdAt])
+  @@index([actor, createdAt])
+  @@index([action, createdAt])
+}
+
+// Money record of a permanently deleted video. Written in the same transaction as the delete, never deleted.
+// Its earnings keep counting in the blogger's balance exactly like the video did, and its link stays blocked as a duplicate.
+model VideoLedger {
+  id           String    @id @default(cuid())
+  videoId      String    @unique // id the video had
+  bloggerId    String
+  blogger      Blogger   @relation(fields: [bloggerId], references: [id])
+  platform     Platform
+  url          String
+  status       Review // status at deletion time (only APPROVED counts in the balance)
+  payableViews Int       @default(0)
+  liveViews    Int       @default(0)
+  baseViews    Int?
+  finalViews   Int?
+  earnings     Decimal   @default(0) @db.Decimal(14, 2)
+  submittedAt  DateTime
+  approvedAt   DateTime?
+  trackEndsAt  DateTime
+  rejectReason String?
+  deletedAt    DateTime  @default(now())
+  deletedBy    String // admin email
+
+  @@index([bloggerId, status])
+  @@index([url])
 }
 
 // One row per video per day (IST): views / likes / comments for the 7-day day-wise table. Rows older than 14 days are deleted.

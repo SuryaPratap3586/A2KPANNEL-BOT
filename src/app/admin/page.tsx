@@ -33,14 +33,15 @@ export default async function Dashboard({
       db.video.count({ where: { status: "PENDING" } }),
       db.video.count({ where: { status: "APPROVED" } }),
       db.withdrawal.count({ where: open }),
-      db.video.aggregate({
-        _sum: { views: true },
-        where: { status: "APPROVED" },
-      }),
-      db.video.aggregate({
-        _sum: { earnings: true },
-        where: { status: "APPROVED" },
-      }),
+      // totals include permanently deleted videos (their money is kept in VideoLedger)
+      Promise.all([
+        db.video.aggregate({ _sum: { views: true }, where: { status: "APPROVED" } }),
+        db.videoLedger.aggregate({ _sum: { payableViews: true }, where: { status: "APPROVED" } }),
+      ]).then(([v, l]) => ({ _sum: { views: (v._sum.views ?? 0) + (l._sum.payableViews ?? 0) } })),
+      Promise.all([
+        db.video.aggregate({ _sum: { earnings: true }, where: { status: "APPROVED" } }),
+        db.videoLedger.aggregate({ _sum: { earnings: true }, where: { status: "APPROVED" } }),
+      ]).then(([v, l]) => ({ _sum: { earnings: Number(v._sum.earnings ?? 0) + Number(l._sum.earnings ?? 0) } })),
       db.withdrawal.aggregate({ _sum: { amount: true }, where: open }),
       db.admin.findMany({ orderBy: { createdAt: "asc" } }),
       db.video.groupBy({

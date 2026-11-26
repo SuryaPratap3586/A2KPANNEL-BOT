@@ -12,9 +12,13 @@ export async function bloggerBalance(
   id: string,
   c: Prisma.TransactionClient = db,
 ) {
-  const [e, a, w] = await Promise.all([
+  const [e, l, a, w] = await Promise.all([
     c.video.aggregate({
       where: { bloggerId: id, status: "APPROVED", trackEndsAt: { lte: new Date() } }, // still tracking = not payable yet
+      _sum: { earnings: true },
+    }),
+    c.videoLedger.aggregate({
+      where: { bloggerId: id, status: "APPROVED", trackEndsAt: { lte: new Date() } }, // deleted videos: same rule
       _sum: { earnings: true },
     }),
     c.adjustment.aggregate({
@@ -26,13 +30,18 @@ export async function bloggerBalance(
       _sum: { amount: true },
     }),
   ]);
-  return n(e._sum.earnings) + n(a._sum.amount) - n(w._sum.amount);
+  return n(e._sum.earnings) + n(l._sum.earnings) + n(a._sum.amount) - n(w._sum.amount);
 }
 
-/** Balances of many bloggers in 3 queries (list pages), same rules as bloggerBalance. */
+/** Balances of many bloggers in 4 queries (list pages), same rules as bloggerBalance. */
 export async function bloggerBalances(ids: string[]) {
-  const [e, a, w] = await Promise.all([
+  const [e, l, a, w] = await Promise.all([
     db.video.groupBy({
+      by: ["bloggerId"],
+      where: { bloggerId: { in: ids }, status: "APPROVED", trackEndsAt: { lte: new Date() } },
+      _sum: { earnings: true },
+    }),
+    db.videoLedger.groupBy({
       by: ["bloggerId"],
       where: { bloggerId: { in: ids }, status: "APPROVED", trackEndsAt: { lte: new Date() } },
       _sum: { earnings: true },
@@ -42,6 +51,7 @@ export async function bloggerBalances(ids: string[]) {
   ]);
   const out = new Map<string, number>(ids.map((id) => [id, 0]));
   for (const r of e) out.set(r.bloggerId, (out.get(r.bloggerId) ?? 0) + n(r._sum?.earnings));
+  for (const r of l) out.set(r.bloggerId, (out.get(r.bloggerId) ?? 0) + n(r._sum?.earnings));
   for (const r of a) if (r.bloggerId) out.set(r.bloggerId, (out.get(r.bloggerId) ?? 0) + n(r._sum?.amount));
   for (const r of w) if (r.bloggerId) out.set(r.bloggerId, (out.get(r.bloggerId) ?? 0) - n(r._sum?.amount));
   return out;

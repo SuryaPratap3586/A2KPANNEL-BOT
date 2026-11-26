@@ -7,6 +7,7 @@ import { setAgentStatus, setAgentTelegramId, setAgentPlan } from "../actions";
 import AgentForm from "./AgentForm";
 import AdjustForm from "../AdjustForm";
 import PlanBadge from "../PlanBadge";
+import StatusButtons from "../StatusButtons";
 export const dynamic = "force-dynamic";
 
 export default async function Agents({
@@ -48,8 +49,8 @@ export default async function Agents({
       <h1 className="text-xl font-semibold">Agents</h1>
       {searchParams.msg && <p className="card text-sm">{searchParams.msg}</p>}
       <AgentForm plans={planOpts} />
-      <div className="card">
-        <table>
+      <div className="card overflow-x-auto !p-2 md:!p-3">
+        <table className="min-w-[900px]">
           <thead>
             <tr>
               <th>Name</th>
@@ -61,7 +62,6 @@ export default async function Agents({
               <th>Status</th>
               <th>Payment details</th>
               <th>Adjust balance</th>
-              <th />
             </tr>
           </thead>
           <tbody>
@@ -116,23 +116,12 @@ export default async function Agents({
                   ).toFixed(2)}
                 </td>
                 <td>{(bal.get(a.id) ?? 0).toFixed(2)}</td>
-                <td>{a.status}</td>
+                <td>
+                  <StatusButtons id={a.id} status={a.status} action={setAgentStatus} who={`agent ${a.name}`} />
+                </td>
                 <td className="max-w-xs truncate">{a.bankDetails ?? "-"}</td>
                 <td>
                   <AdjustForm kind="agent" id={a.id} />
-                </td>
-                <td className="flex gap-1">
-                  {["ACTIVE", "SUSPENDED", "DELETED"]
-                    .filter((s) => s !== a.status)
-                    .map((s) => (
-                      <form key={s} action={setAgentStatus}>
-                        <input type="hidden" name="id" value={a.id} />
-                        <input type="hidden" name="status" value={s} />
-                        <Btn className={s === "ACTIVE" ? "btn-g" : "btn-r"}>
-                          {s}
-                        </Btn>
-                      </form>
-                    ))}
                 </td>
               </tr>
             ))}

@@ -18,6 +18,8 @@ import {
   tgAgent,
   WEBAPP_URL,
   withTimeout,
+  MAINTENANCE,
+  once,
 } from "./common";
 
 // Blogger bot: /start registers the blogger. Everything else is in the Mini App.
@@ -77,7 +79,7 @@ const safe = (fn: (ctx: any) => Promise<unknown>) => async (ctx: any) => {
       "blogger bot action failed:",
       e?.description ?? e?.code ?? e?.name ?? "error",
     );
-    ctx.reply("⚠️ Something went wrong, please try again.").catch(() => {});
+    ctx.reply(MAINTENANCE).catch(() => {});
   }
 };
 
@@ -86,7 +88,7 @@ const agentCache = new Map<number, { agent: boolean; lang: Lang; t: number }>();
 
 export function bloggerBot(token: string) {
   const bot = new Telegraf(token, { telegram: { agent: tgAgent } });
-  bot.use(background, timing, privateOnly, rateLimit, safeReply);
+  bot.use(once(), background, timing, privateOnly, rateLimit, safeReply);
 
   bot.use(async (ctx, next) => {
     const id = ctx.from?.id;
@@ -152,6 +154,7 @@ export function bloggerBot(token: string) {
         where: { telegramId: BigInt(ctx.from.id) },
       });
       if (!b) return;
+      if (b.status !== "ACTIVE") return ctx.reply(tr(b.lang, "suspended"));
       await ctx.reply(await videoTimeline(b.id, b.lang), {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
@@ -214,8 +217,10 @@ export function bloggerBot(token: string) {
     }),
   );
 
-  bot.catch((e: any) =>
-    console.error("blogger bot error:", e?.code ?? e?.name ?? "error"),
-  );
+  // any error a handler did not catch (e.g. database down in a middleware): friendly message, details in the log only
+  bot.catch((e: any, ctx: any) => {
+    console.error("blogger bot error:", e?.description ?? e?.code ?? e?.name ?? "error");
+    if (ctx?.chat?.type === "private") ctx.reply(MAINTENANCE).catch(() => {});
+  });
   return bot;
 }

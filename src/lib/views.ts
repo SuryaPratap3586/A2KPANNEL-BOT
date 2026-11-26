@@ -1,6 +1,7 @@
 import { db } from "./db";
 import { FetchError, getVideoInfo } from "./providers";
 import { ARCHIVE_AFTER_MS, istDay } from "./week";
+import { deletableWhere } from "./audit";
 
 /** Adjusted (payable) views drive earnings: earned = (new - old views) / 1,000,000 x CURRENT Rs-per-million rate (rate snapshot kept per row).
  *  AUTO (cron) / FETCH (admin pressed fetch) never go down. MANUAL (admin typed) can also correct downwards and marks the video as "edited",
@@ -200,16 +201,6 @@ export async function fetchAll(actorId?: string, budgetMs = 45_000) {
   return { tried, updated, remaining };
 }
 
-/** Videos in the Archive (not deleted): archive date saved by the cron, or completed more than 3 days ago. */
-export const archivedWhere = (now = new Date()) => ({
-  status: "APPROVED" as const,
-  deletedAt: null,
-  OR: [
-    { archivedAt: { not: null } },
-    { trackEndsAt: { lte: new Date(now.getTime() - ARCHIVE_AFTER_MS) } },
-  ],
-});
-
 /** Completed videos stay on the Completed tab for 3 more days, then move to the Archive. Nothing is deleted:
  *  dates, fetched views, payable views and earnings are kept until an admin deletes the video from the Archive. */
 export async function archiveCompleted(now = new Date()) {
@@ -225,7 +216,7 @@ export async function archiveCompleted(now = new Date()) {
   return r.count;
 }
 
-/** Deletes day-wise stats and repost records older than 14 days, and audit logs older than 3 days.
+/** Deletes day-wise stats and repost records older than 14 days, and audit logs older than 3 days (money / security logs: 90 days).
  *  Videos and earnings are kept, so balances never change. */
 export async function cleanupOld() {
   const s = await db.videoStat.deleteMany({
@@ -234,8 +225,14 @@ export async function cleanupOld() {
   const r = await db.repost.deleteMany({
     where: { createdAt: { lt: new Date(Date.now() - 14 * 86_400_000) } },
   });
+  // ordinary logs: 3 days; money and security logs (payments, adjustments, logins, deletions...): 90 days
   const a = await db.auditLog.deleteMany({
-    where: { createdAt: { lt: new Date(Date.now() - 3 * 86_400_000) } },
+    where: {
+      OR: [
+        { AND: [deletableWhere, { createdAt: { lt: new Date(Date.now() - 3 * 86_400_000) } }] },
+        { createdAt: { lt: new Date(Date.now() - 90 * 86_400_000) } },
+      ],
+    },
   });
   return { stats: s.count, reposts: r.count, auditLogs: a.count };
 }

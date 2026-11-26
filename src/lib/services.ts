@@ -204,9 +204,12 @@ export async function submitVideo(
   const url = normalizeVideoUrl(platform, raw);
   if (!url) return { error: "e_badUrl" };
 
-  const dup = await db.video.findUnique({ where: { url } });
-  if (dup) {
-    await db.repost.create({ data: { bloggerId, url, originalId: dup.id } });
+  const [dup, deleted] = await Promise.all([
+    db.video.findUnique({ where: { url } }),
+    db.videoLedger.findFirst({ where: { url }, select: { id: true } }), // permanently deleted videos stay duplicates
+  ]);
+  if (dup || deleted) {
+    await db.repost.create({ data: { bloggerId, url, originalId: dup?.id } });
     return { error: "e_dup" };
   }
 
@@ -440,10 +443,16 @@ export async function bloggerData(id: string) {
         take: 30,
       }),
       bloggerBalance(id),
-      db.video.aggregate({
-        where: { bloggerId: id, status: "APPROVED", trackEndsAt: { lte: now } },
-        _sum: { views: true },
-      }), // total views = videos whose 7 days are complete
+      Promise.all([
+        db.video.aggregate({
+          where: { bloggerId: id, status: "APPROVED", trackEndsAt: { lte: now } },
+          _sum: { views: true },
+        }),
+        db.videoLedger.aggregate({
+          where: { bloggerId: id, status: "APPROVED", trackEndsAt: { lte: now } },
+          _sum: { payableViews: true },
+        }), // permanently deleted videos still count
+      ]).then(([v, l]) => ({ _sum: { views: (v._sum.views ?? 0) + (l._sum.payableViews ?? 0) } })), // total views = videos whose 7 days are complete
       db.repost.findMany({
         where: { bloggerId: id },
         orderBy: { createdAt: "desc" },

@@ -8,7 +8,6 @@ import { requireStaff, requireSuper } from "@/lib/auth";
 import { randomToken, sha256 } from "@/lib/security";
 import {
   applyViews,
-  archivedWhere,
   fetchAll,
   recordStat,
   refreshVideo,
@@ -21,6 +20,10 @@ import { tgSend } from "@/lib/notify";
 import { istDateTime, trackEnd } from "@/lib/week";
 import { TARGETS, Target, createBroadcast } from "@/lib/broadcast";
 import { isBloggerPlatform } from "@/lib/platforms";
+import { purgeVideos } from "@/lib/videoDelete";
+import { isArchiveFilter, tabWhere } from "@/lib/videoTabs";
+import { AuditFilter, auditWhere, deletableWhere } from "@/lib/audit";
+import type { Prisma } from "@prisma/client";
 
 const id = z.string().cuid();
 const pw = z
@@ -42,65 +45,93 @@ export async function reviewVideo(fd: FormData) {
   const decision = z.enum(["APPROVED", "REJECTED"]).parse(fd.get("decision"));
   const reason =
     decision === "REJECTED"
-      ? z.string().trim().min(2).max(200).parse(fd.get("reason"))
+      ? z.string().trim().min(2, "A rejection reason is required.").max(200).parse(fd.get("reason"))
       : null;
-  // only pending videos can be reviewed, so counts per admin stay honest
+  const tab = String(fd.get("tab") ?? "PENDING");
   const now = new Date(); // approval timestamp = start of this video's own 168-hour tracking window
-  const u = await db.video.updateMany({
-    where: { id: vid, status: "PENDING" },
-    data: {
-      status: decision,
-      rejectReason: reason,
-      reviewedById: me.id,
-      reviewedAt: now,
-      ...(decision === "APPROVED" ? { trackEndsAt: trackEnd(now) } : {}),
-    },
-  });
-  if (u.count === 1) {
-    const v = await db.video.findUniqueOrThrow({
-      where: { id: vid },
-      include: { blogger: true },
-    });
-    await log(me.email, "VIDEO_" + decision, vid);
-    // INITIAL views (baseline of the 168 hours) are fetched now and saved before the page answers (at most 15 s;
-    // if the platform is slow or fails, the hourly cron retries during the first 6 hours, or the admin types them).
-    if (decision === "APPROVED")
-      await Promise.race([
-        refreshVideo(vid, "AUTO").catch(() => {}),
-        new Promise((r) => setTimeout(r, 15_000)),
-      ]);
-    // Telegram message and agent bonus check run in the background so the button answers at once
-    void tgSend(
-      process.env.BLOGGER_BOT_TOKEN,
-      v.blogger.telegramId,
-      decision === "APPROVED"
-        ? `✅ Your video was approved:\n${v.url}\nViews are tracked for 7 days (168 hours) from now.`
-        : `❌ Your video was rejected (${reason}):\n${v.url}`,
+  // Pending videos can be approved or rejected. An approved video (Tracking / Completed) can still be rejected,
+  // but only while it has no earnings, so a rejection never takes money away from a balance.
+  const u =
+    decision === "APPROVED"
+      ? await db.video.updateMany({
+          where: { id: vid, status: "PENDING" },
+          data: { status: "APPROVED", rejectReason: null, reviewedById: me.id, reviewedAt: now, trackEndsAt: trackEnd(now) },
+        })
+      : await db.video.updateMany({
+          where: { id: vid, OR: [{ status: "PENDING" }, { status: "APPROVED", earnings: 0 }] },
+          data: {
+            status: "REJECTED",
+            rejectReason: reason,
+            rejectedAt: now,
+            rejectedBy: me.email,
+            frozen: true,
+            ...(tab === "PENDING" ? { reviewedById: me.id, reviewedAt: now } : {}), // keeps the approval time of an approved video
+          },
+        });
+  if (u.count !== 1) {
+    const cur = await db.video.findUnique({ where: { id: vid }, select: { status: true, earnings: true } });
+    back(
+      `/admin/videos?status=${tab}`,
+      cur?.status === "APPROVED" && Number(cur.earnings) !== 0
+        ? "This video already has earnings. Set its payable views to 0 first (the payment is then removed), then reject it."
+        : "This video was already reviewed by someone else.",
     );
-    if (decision === "APPROVED")
-      creditEligible({ bloggerId: v.bloggerId }).catch(() => {});
   }
+  const v = await db.video.findUniqueOrThrow({
+    where: { id: vid },
+    include: { blogger: true },
+  });
+  await log(me.email, "VIDEO_" + decision, decision === "REJECTED" ? `${vid} reason="${reason}"` : vid);
+  // INITIAL views (baseline of the 168 hours) are fetched now and saved before the page answers (at most 15 s;
+  // if the platform is slow or fails, the hourly cron retries during the first 6 hours, or the admin types them).
+  if (decision === "APPROVED")
+    await Promise.race([
+      refreshVideo(vid, "AUTO").catch(() => {}),
+      new Promise((r) => setTimeout(r, 15_000)),
+    ]);
+  // Telegram message and agent bonus check run in the background so the button answers at once
+  void tgSend(
+    process.env.BLOGGER_BOT_TOKEN,
+    v.blogger.telegramId,
+    decision === "APPROVED"
+      ? `✅ Your video was approved:\n${v.url}\nViews are tracked for 7 days (168 hours) from now.`
+      : `❌ Your video was rejected.\nReason: ${reason}\n${v.url}`,
+  );
+  if (decision === "APPROVED")
+    creditEligible({ bloggerId: v.bloggerId }).catch(() => {});
   revalidatePath("/admin/videos");
 }
 
-/** Super admin deletes a video from the Archive. It disappears from the panel and the apps; its earnings stay in the blogger's
- *  balance and its payment history is kept, so no balance changes. Only archived videos can be deleted. */
-export async function deleteArchivedVideo(fd: FormData) {
+/** Super admin permanently deletes videos (one, the ticked ones, or all of the current tab + filter).
+ *  Money is never lost: purgeVideos keeps each video's earnings in VideoLedger in the same transaction,
+ *  so balances, payments, withdrawals and agent bonuses stay exactly as they were. Pending videos cannot be bulk deleted. */
+export async function deleteVideos(fd: FormData) {
   const me = await requireSuper();
-  const vid = id.parse(fd.get("id"));
-  if (fd.get("confirm") !== "yes")
-    back("/admin/videos?status=ARCHIVE", "Tick the box to confirm the delete.");
-  const now = new Date();
-  const [, u] = await db.$transaction([
-    // archive date not saved yet (cron did not run): save it, so the record keeps it
-    db.video.updateMany({ where: { id: vid, ...archivedWhere(now), archivedAt: null }, data: { archivedAt: now } }),
-    db.video.updateMany({ where: { id: vid, ...archivedWhere(now) }, data: { deletedAt: now } }),
-  ]);
-  if (u.count === 1) await log(me.email, "VIDEO_DELETED", vid);
-  back(
-    "/admin/videos?status=ARCHIVE",
-    u.count === 1 ? "Video deleted from the archive." : "Only archived videos can be deleted.",
-  );
+  const tab = z.enum(["TRACKING", "COMPLETED", "ARCHIVE", "REJECTED"]).parse(fd.get("tab"));
+  const f = String(fd.get("f") ?? "");
+  const filter = isArchiveFilter(f) && tab === "ARCHIVE" ? f : undefined;
+  const ret = `/admin/videos?status=${tab}${filter ? "&f=" + filter : ""}`;
+  if (fd.get("confirm") !== "DELETE") back(ret, 'Nothing deleted: type DELETE to confirm.');
+  const mode = z.enum(["one", "selected", "all"]).parse(fd.get("mode"));
+  const where = tabWhere(tab, new Date(), filter);
+  let ids: string[];
+  if (mode === "all") {
+    // everything this tab shows (plus, in the Archive, videos hidden by the old "delete" which only hid them)
+    const rows = await db.video.findMany({
+      where: tab === "ARCHIVE" && !filter ? { OR: [where, { deletedAt: { not: null } }] } : where,
+      select: { id: true },
+      take: 5000,
+    });
+    ids = rows.map((r) => r.id);
+  } else {
+    const asked = z.array(id).max(5000).parse(fd.getAll("ids").map(String));
+    // only ids that really belong to this tab can be deleted from it
+    const rows = await db.video.findMany({ where: { AND: [where, { id: { in: asked } }] }, select: { id: true } });
+    ids = rows.map((r) => r.id);
+  }
+  if (!ids.length) back(ret, "Nothing to delete: no video was selected.");
+  const n = await purgeVideos(ids, me.email);
+  back(ret, `${n} video(s) permanently deleted. Earnings, payments and balances are unchanged.`);
 }
 
 export async function setViews(fd: FormData) {
@@ -809,4 +840,29 @@ export async function retryBroadcast(fd: FormData) {
   if (r.count) await db.broadcast.update({ where: { id: bid }, data: { state: "SENDING", finishedAt: null } });
   await log(me.email, "BROADCAST_RETRY", `${bid} ${r.count}`);
   back("/admin/broadcast", r.count ? `${r.count} failed message(s) queued again.` : "Nothing to retry (users who blocked the bot are not retried).");
+}
+
+/* ───────────── Audit logs (super admin) ───────────── */
+
+/** Deletes one log, the ticked logs, or all logs of the current filter. Money and security logs are protected and are
+ *  never deleted here. Only AuditLog rows are touched (no application data). The deletion itself is logged (protected). */
+export async function deleteAuditLogs(fd: FormData) {
+  const me = await requireSuper();
+  const f: AuditFilter = {
+    from: String(fd.get("from") ?? ""),
+    to: String(fd.get("to") ?? ""),
+    actor: String(fd.get("actor") ?? ""),
+    action: String(fd.get("action") ?? ""),
+    module: String(fd.get("module") ?? ""),
+  };
+  const ret = "/admin/audit?" + new URLSearchParams(Object.entries(f).filter(([, v]) => v) as [string, string][]).toString();
+  if (fd.get("confirm") !== "DELETE") back(ret, "Nothing deleted: type DELETE to confirm.");
+  const mode = z.enum(["one", "selected", "all"]).parse(fd.get("mode"));
+  const where: Prisma.AuditLogWhereInput =
+    mode === "all"
+      ? { AND: [auditWhere(f), deletableWhere] }
+      : { AND: [{ id: { in: z.array(id).max(5000).parse(fd.getAll("ids").map(String)) } }, deletableWhere] };
+  const r = await db.auditLog.deleteMany({ where });
+  if (r.count) await log(me.email, "AUDIT_DELETED", `${r.count} log(s) deleted (${mode})`);
+  back(ret, r.count ? `${r.count} log(s) deleted. Protected money and security logs were kept.` : "Nothing deleted (protected logs cannot be deleted).");
 }

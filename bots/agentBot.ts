@@ -17,6 +17,8 @@ import {
   tgAgent,
   WEBAPP_URL,
   withTimeout,
+  MAINTENANCE,
+  once,
 } from "./common";
 
 // Agent bot: My Profile, Add Blogger, Language + Open App (everything else lives in the Mini App).
@@ -44,13 +46,13 @@ const safe = (fn: (ctx: any) => Promise<unknown>) => async (ctx: any) => {
       "agent bot action failed:",
       e?.description ?? e?.code ?? e?.name ?? "error",
     );
-    ctx.reply("⚠️ Something went wrong, please try again.").catch(() => {});
+    ctx.reply(MAINTENANCE).catch(() => {});
   }
 };
 
 export function agentBot(token: string) {
   const bot = new Telegraf(token, { telegram: { agent: tgAgent } });
-  bot.use(background, timing, privateOnly, rateLimit, safeReply);
+  bot.use(once(), background, timing, privateOnly, rateLimit, safeReply);
   const me = (id: number) =>
     cached(`agent:${id}`, 30_000, () =>
       db.agent.findFirst({
@@ -148,12 +150,14 @@ export function agentBot(token: string) {
       await ctx.reply(tr(a.lang, "loggedIn", { name: a.name }), menu(a.lang));
     } catch (e: any) {
       console.error("agent bot login failed:", e?.code ?? e?.name ?? "error");
-      ctx.reply("⚠️ Something went wrong, please try again.").catch(() => {});
+      ctx.reply(MAINTENANCE).catch(() => {});
     }
   });
 
-  bot.catch((e: any) =>
-    console.error("agent bot error:", e?.code ?? e?.name ?? "error"),
-  );
+  // any error a handler did not catch (e.g. database down in a middleware): friendly message, details in the log only
+  bot.catch((e: any, ctx: any) => {
+    console.error("agent bot error:", e?.description ?? e?.code ?? e?.name ?? "error");
+    if (ctx?.chat?.type === "private") ctx.reply(MAINTENANCE).catch(() => {});
+  });
   return bot;
 }

@@ -5,25 +5,27 @@ import { db } from "@/lib/db";
 import { pageStaff } from "@/lib/auth";
 import { ARCHIVE_AFTER_MS, istDateTime, trackState } from "@/lib/week";
 import { accountName } from "@/lib/platforms";
-import { archivedWhere } from "@/lib/views";
+import {
+  ARCHIVE_FILTERS,
+  TABS,
+  Tab,
+  VideoTab,
+  isArchiveFilter,
+  tabWhere,
+} from "@/lib/videoTabs";
 import PlanBadge from "../PlanBadge";
-import { reviewVideo, fetchAllAction } from "../actions";
+import Pager from "../Pager";
+import { BulkDelete, PickBox, RejectButton } from "../Confirm";
+import { reviewVideo, fetchAllAction, deleteVideos } from "../actions";
 import VideoCard from "./VideoCard";
 export const dynamic = "force-dynamic";
 
 // Every approved video has its OWN 168 hours (from the approval time). While they run, the video is in "Tracking";
 // when they are over it moves to "Completed". Views: INITIAL (fetched at approval) and 7-DAY (fetched after the 168 hours),
 // difference = 7-day - initial. Payment comes only from the payable views the admin enters on Completed.
-// 3 days after the 168 hours a completed video moves to "Archive" (all data kept); a super admin can delete it there.
-const TABS = [
-  "PENDING",
-  "TRACKING",
-  "COMPLETED",
-  "ARCHIVE",
-  "REJECTED",
-  "REPOSTS",
-] as const;
-const LABEL: Record<(typeof TABS)[number], string> = {
+// 3 days after the 168 hours a completed video moves to "Archive" (all data kept). A super admin can permanently delete
+// videos (Tracking, Completed, Archive, Rejected); their money is kept in VideoLedger, so balances never change.
+const LABEL: Record<Tab, string> = {
   PENDING: "Pending",
   TRACKING: "Tracking (7 days running)",
   COMPLETED: "Completed (7 days done)",
@@ -42,7 +44,7 @@ const REASONS = [
   "Repost / not own video",
   "Account not linked",
 ];
-const fmt = (n: number) => n.toLocaleString("en-IN");
+const PER_PAGE = 25;
 const STATE: Record<string, [string, string]> = {
   PENDING_APPROVAL: ["Pending Approval", "text-amber-700"],
   TRACKING: ["Tracking in Progress", "text-blue-700"],
@@ -55,6 +57,8 @@ type TimelineV = {
   reviewedAt: Date | null;
   trackEndsAt: Date;
   submittedVia: string;
+  rejectedAt: Date | null;
+  rejectedBy: string | null;
 };
 /** Submission, approval and tracking timestamps (IST). Tracking = approval timestamp + exactly 168 hours. */
 function Timeline({ v, now }: { v: TimelineV; now: Date }) {
@@ -66,17 +70,19 @@ function Timeline({ v, now }: { v: TimelineV; now: Date }) {
         Submitted: {istDateTime(v.createdAt)} (via{" "}
         {v.submittedVia === "BOT" ? "bot" : "app"})
       </div>
-      {v.status !== "PENDING" && v.reviewedAt && (
+      {v.status === "REJECTED" ? (
         <div>
-          {v.status === "APPROVED" ? "Approved" : "Rejected"}:{" "}
-          {istDateTime(v.reviewedAt)}
+          Rejected: {istDateTime(v.rejectedAt ?? v.reviewedAt)}
+          {v.rejectedBy ? ` by ${v.rejectedBy}` : ""}
         </div>
-      )}
-      {v.status === "APPROVED" && (
-        <>
-          <div>Tracking start: {istDateTime(v.reviewedAt ?? v.createdAt)}</div>
-          <div>Tracking end: {istDateTime(v.trackEndsAt)}</div>
-        </>
+      ) : (
+        v.status === "APPROVED" &&
+        v.reviewedAt && (
+          <>
+            <div>Approved: {istDateTime(v.reviewedAt)}</div>
+            <div>Tracking end: {istDateTime(v.trackEndsAt)}</div>
+          </>
+        )
       )}
     </div>
   );
@@ -86,27 +92,22 @@ function Timeline({ v, now }: { v: TimelineV; now: Date }) {
 export default async function Videos({
   searchParams,
 }: {
-  searchParams: { status?: string; msg?: string };
+  searchParams: { status?: string; msg?: string; f?: string; page?: string };
 }) {
   const me = await pageStaff();
+  const isSuper = me.role === "SUPER";
   const asked =
     searchParams.status === "APPROVED" ? "TRACKING" : searchParams.status; // old links
-  const tab = (TABS as readonly string[]).includes(asked ?? "")
-    ? (asked as (typeof TABS)[number])
+  const tab: Tab = (TABS as readonly string[]).includes(asked ?? "")
+    ? (asked as Tab)
     : "PENDING";
+  const filter =
+    tab === "ARCHIVE" && isArchiveFilter(searchParams.f) ? searchParams.f : undefined;
+  const page = Math.max(1, parseInt(searchParams.page ?? "1", 10) || 1);
   const now = new Date();
   const isVideoTab = tab !== "REPOSTS";
   const approvedTab = tab === "TRACKING" || tab === "COMPLETED" || tab === "ARCHIVE";
-  // Deleted videos are never shown. Completed ones stay on Completed for 3 days after the end, then they are in the Archive
-  // (decided by the clock, so it is right even before the hourly cron has saved the archive date).
-  const cutoff = new Date(now.getTime() - ARCHIVE_AFTER_MS);
-  const W: Record<Exclude<(typeof TABS)[number], "REPOSTS">, Prisma.VideoWhereInput> = {
-    PENDING: { status: "PENDING", deletedAt: null },
-    REJECTED: { status: "REJECTED", deletedAt: null },
-    TRACKING: { status: "APPROVED", deletedAt: null, trackEndsAt: { gt: now } },
-    COMPLETED: { status: "APPROVED", deletedAt: null, archivedAt: null, trackEndsAt: { lte: now, gt: cutoff } },
-    ARCHIVE: archivedWhere(now),
-  };
+  const canBulk = isSuper && isVideoTab && tab !== "PENDING";
   const orderBy: Prisma.VideoOrderByWithRelationInput =
     tab === "PENDING"
       ? { createdAt: "asc" }
@@ -115,34 +116,36 @@ export default async function Videos({
         : tab === "COMPLETED" || tab === "ARCHIVE"
           ? { trackEndsAt: "desc" }
           : { createdAt: "desc" };
+  const videoTabs = TABS.filter((t): t is VideoTab => t !== "REPOSTS");
 
   // the page's queries run at the same time instead of one after another
-  const [list, reposts, tabCounts, repostCount] = await Promise.all([
+  const [list, reposts, tabCounts, repostCount, shown] = await Promise.all([
     isVideoTab
       ? db.video.findMany({
-          where: W[tab as keyof typeof W],
+          where: tabWhere(tab, now, filter),
           include: {
             blogger: { include: { agent: { include: { plan: true } } } },
             reviewedBy: true,
             account: true,
           },
           orderBy,
-          take: 150,
+          skip: (page - 1) * PER_PAGE,
+          take: PER_PAGE,
         })
       : [],
     !isVideoTab
       ? db.repost.findMany({
           include: { blogger: true, original: { include: { blogger: true } } },
           orderBy: { createdAt: "desc" },
-          take: 150,
+          skip: (page - 1) * PER_PAGE,
+          take: PER_PAGE,
         })
       : [],
     Promise.all(
-      (Object.keys(W) as (keyof typeof W)[]).map(
-        async (k) => [k, await db.video.count({ where: W[k] })] as const,
-      ),
+      videoTabs.map(async (k) => [k, await db.video.count({ where: tabWhere(k, now) })] as const),
     ),
     db.repost.count(),
+    filter ? db.video.count({ where: tabWhere("ARCHIVE", now, filter) }) : Promise.resolve(-1),
   ]);
   const stats =
     approvedTab && list.length
@@ -151,8 +154,9 @@ export default async function Videos({
           orderBy: { day: "asc" },
         })
       : [];
-  const n = (t: (typeof TABS)[number]) =>
+  const n = (t: Tab) =>
     t === "REPOSTS" ? repostCount : (tabCounts.find(([k]) => k === t)?.[1] ?? 0);
+  const total = shown >= 0 ? shown : n(tab); // what this tab (+ filter) has in total
   const open = (u: string) => (
     <a
       className="underline"
@@ -171,6 +175,12 @@ export default async function Videos({
         ⚠ owner not verified, check manually
       </span>
     );
+  const href = (p: Record<string, string | number | undefined>) =>
+    "/admin/videos?" +
+    new URLSearchParams(
+      Object.entries(p).filter(([, v]) => v !== undefined && v !== "") as [string, string][],
+    ).toString();
+  const formId = "bulk-videos";
 
   return (
     <>
@@ -180,15 +190,34 @@ export default async function Videos({
         {TABS.map((t) => (
           <Link
             key={t}
-            href={`/admin/videos?status=${t}`}
+            href={href({ status: t })}
             className={"underline " + (t === tab ? "font-bold" : "")}
           >
             {LABEL[t]} ({n(t)})
           </Link>
         ))}
       </div>
+      {tab === "ARCHIVE" && (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <Link
+            href={href({ status: "ARCHIVE" })}
+            className={"rounded-full border px-2.5 py-1 " + (!filter ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white")}
+          >
+            All
+          </Link>
+          {Object.entries(ARCHIVE_FILTERS).map(([k, l]) => (
+            <Link
+              key={k}
+              href={href({ status: "ARCHIVE", f: k })}
+              className={"rounded-full border px-2.5 py-1 " + (filter === k ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white")}
+            >
+              {l}
+            </Link>
+          ))}
+        </div>
+      )}
       {approvedTab && (
-        <details className="card text-xs text-slate-600">
+        <details className="card text-xs text-slate-600 !py-2">
           <summary className="cursor-pointer text-sm font-medium">
             How views and payment work
           </summary>
@@ -206,9 +235,14 @@ export default async function Videos({
               and you can type the views under <b>Enter views manually</b>.
             </li>
             <li>
-              Fetched views never create a payment. On the Completed tab you
+              Fetched views never create a payment. After the 168 hours you
               enter the <b>payable views</b>; the payment is calculated only
               from them.
+            </li>
+            <li>
+              A completed video moves to the <b>Archive</b>{" "}
+              {ARCHIVE_AFTER_MS / 86_400_000} days after its tracking end.
+              Deleting a video never changes earnings, payments or balances.
             </li>
           </ul>
         </details>
@@ -222,40 +256,31 @@ export default async function Videos({
           </span>
         </form>
       )}
-      {tab === "COMPLETED" && (
-        <p className="text-xs text-slate-500">
-          A completed video stays here for {ARCHIVE_AFTER_MS / 86_400_000} days after
-          its tracking end, then it moves to the Archive automatically (nothing
-          is deleted).
-        </p>
-      )}
-      {tab === "ARCHIVE" && (
-        <p className="text-xs text-slate-500">
-          Videos whose 7 days ended more than {ARCHIVE_AFTER_MS / 86_400_000} days
-          ago. All dates, fetched views, payable views and payments are kept.
-          {me.role === "SUPER"
-            ? " Deleting a video hides it everywhere; its earnings stay in the blogger's balance."
-            : ""}
-        </p>
-      )}
       {tab === "PENDING" && (
         <p className="text-xs text-slate-500">
           Approving a video fetches its initial views and starts its own 168
-          hours. The submitted time is shown under each video.
+          hours. Rejecting asks for a reason (the blogger sees it).
         </p>
       )}
-      <datalist id="reasons">
-        {REASONS.map((r) => (
-          <option key={r} value={r} />
-        ))}
-      </datalist>
+      {canBulk && (
+        <BulkDelete
+          key={`${tab}-${filter}-${page}`}
+          formId={formId}
+          action={deleteVideos}
+          hidden={{ tab, f: filter ?? "" }}
+          total={total}
+          what={filter ? `"${ARCHIVE_FILTERS[filter]}" videos` : `videos in ${LABEL[tab]}`}
+          note="Earnings, payable views and dates are saved in the money ledger first, so balances, payments and agent bonuses do not change. The links stay blocked as duplicates."
+        />
+      )}
 
       {/* Pending / Rejected: compact table (scrolls sideways on small screens) */}
       {isVideoTab && !approvedTab && (
-        <div className="card overflow-x-auto">
+        <div className="card overflow-x-auto !p-2 md:!p-3">
           <table className="min-w-[640px]">
             <thead>
               <tr>
+                {canBulk && <th className="w-6" />}
                 <th>Blogger / Agent</th>
                 <th>Platform / Username</th>
                 <th>Video</th>
@@ -266,6 +291,11 @@ export default async function Videos({
             <tbody>
               {list.map((v) => (
                 <tr key={v.id}>
+                  {canBulk && (
+                    <td>
+                      <PickBox formId={formId} value={v.id} />
+                    </td>
+                  )}
                   <td>
                     {v.blogger.name}
                     <div className="text-xs text-slate-500">
@@ -288,28 +318,28 @@ export default async function Videos({
                     {owner(v)}
                   </td>
                   {tab === "PENDING" ? (
-                    <td className="space-y-1">
-                      <form action={reviewVideo}>
-                        <input type="hidden" name="id" value={v.id} />
-                        <input type="hidden" name="decision" value="APPROVED" />
-                        <Btn className="btn-g">Approve</Btn>
-                      </form>
-                      <form action={reviewVideo} className="flex flex-wrap gap-1">
-                        <input type="hidden" name="id" value={v.id} />
-                        <input type="hidden" name="decision" value="REJECTED" />
-                        <input
-                          name="reason"
-                          list="reasons"
-                          required
-                          minLength={2}
-                          placeholder="Reason (pick or write)"
-                          className="inp w-44"
+                    <td>
+                      <div className="flex flex-wrap gap-1">
+                        <form action={reviewVideo}>
+                          <input type="hidden" name="id" value={v.id} />
+                          <input type="hidden" name="decision" value="APPROVED" />
+                          <Btn className="btn-g !px-2.5 !py-1">Approve</Btn>
+                        </form>
+                        <RejectButton
+                          action={reviewVideo}
+                          hidden={{ id: v.id, decision: "REJECTED", tab: "PENDING" }}
+                          reasons={REASONS}
+                          small
                         />
-                        <Btn className="btn-r">Reject</Btn>
-                      </form>
+                      </div>
                     </td>
                   ) : (
-                    <td>{v.reviewedBy?.name ?? "—"}</td>
+                    <td>
+                      {v.rejectedBy ?? v.reviewedBy?.name ?? "—"}
+                      <div className="text-xs text-slate-500">
+                        {istDateTime(v.rejectedAt ?? v.reviewedAt)}
+                      </div>
+                    </td>
                   )}
                   {tab === "REJECTED" && <td>{v.rejectReason}</td>}
                 </tr>
@@ -322,9 +352,9 @@ export default async function Videos({
         </div>
       )}
 
-      {/* Tracking / Completed: one card per video (see VideoCard.tsx) */}
+      {/* Tracking / Completed / Archive: one compact card per video (see VideoCard.tsx) */}
       {approvedTab && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           {list.map((v) => (
             <VideoCard
               key={v.id}
@@ -332,7 +362,18 @@ export default async function Videos({
               stats={stats.filter((s) => s.videoId === v.id)}
               tab={tab as "TRACKING" | "COMPLETED" | "ARCHIVE"}
               now={now}
-              isSuper={me.role === "SUPER"}
+              isSuper={isSuper}
+              pick={canBulk ? <PickBox formId={formId} value={v.id} /> : null}
+              reject={
+                Number(v.earnings) === 0 ? (
+                  <RejectButton
+                    action={reviewVideo}
+                    hidden={{ id: v.id, decision: "REJECTED", tab }}
+                    reasons={REASONS}
+                    small
+                  />
+                ) : null
+              }
             />
           ))}
           {!list.length && (
@@ -342,7 +383,7 @@ export default async function Videos({
       )}
 
       {tab === "REPOSTS" && (
-        <div className="card overflow-x-auto">
+        <div className="card overflow-x-auto !p-2 md:!p-3">
           <p className="text-sm text-slate-500">
             Links that were submitted again (duplicates). They are not counted.
             Records older than 14 days are deleted automatically.
@@ -364,7 +405,7 @@ export default async function Videos({
                   <td>{r.blogger.name}</td>
                   <td>{open(r.url)}</td>
                   <td>{r.original?.blogger.name ?? "—"}</td>
-                  <td>{r.original?.status ?? "—"}</td>
+                  <td>{r.original?.status ?? "deleted"}</td>
                 </tr>
               ))}
             </tbody>
@@ -374,6 +415,11 @@ export default async function Videos({
           )}
         </div>
       )}
+      <Pager
+        page={page}
+        pages={Math.ceil(total / PER_PAGE)}
+        href={(p) => href({ status: tab, f: filter, page: p })}
+      />
     </>
   );
 }
