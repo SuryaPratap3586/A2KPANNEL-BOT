@@ -385,6 +385,7 @@ export default function MiniApp() {
                 </>
               ) : (
                 <>
+                  <Row k={t("totalViews")} v={num(d.views ?? 0)} />
                   <Row k={t("bloggers")} v={d.bloggers.length} />
                   <Row k={t("earnings")} v={inr(d.earnings)} />
                   <p style={{ opacity: 0.7, fontSize: 12 }}>
@@ -470,13 +471,11 @@ export default function MiniApp() {
                     />
                     {v.status === "APPROVED" && !isB && (
                       <div style={{ fontSize: 13, marginTop: 4 }}>
-                        {v.state === "COMPLETED" && v.eligibleViews === null ? (
+                        {v.state === "COMPLETED" && !v.payable ? (
                           t("waitingAdmin")
                         ) : v.state === "COMPLETED" ? (
                           <>
-                            {t("eligibleViews")}:{" "}
-                            <b>{num(v.eligibleViews ?? 0)}</b> · {t("payment")}
-                            : <b>{inr(v.payment ?? 0)}</b>
+                            {t("payment")}: <b>{inr(v.payment ?? 0)}</b>
                           </>
                         ) : (
                           t("notFinal", { d: istDateTime(v.trackEnd) })

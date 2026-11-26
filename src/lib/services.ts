@@ -519,7 +519,7 @@ export async function agentData(id: string) {
   });
   const mine = { blogger: { agentId: id } };
   const now = new Date();
-  const [bloggers, videos, pays, balance, bonusAgg] = await Promise.all([
+  const [bloggers, videos, pays, balance, bonusAgg, viewAgg] = await Promise.all([
     db.blogger.findMany({
       where: { agentId: id, status: { not: "DELETED" } },
       include: { _count: { select: { videos: true } } },
@@ -546,9 +546,22 @@ export async function agentData(id: string) {
       },
       _sum: { agentBonus: true },
     }),
+    // TOTAL views of this agent's bloggers (same rule as the blogger dashboard: payable views of videos whose 7 days are
+    // complete, permanently deleted videos included). Only this total is sent: no views per video.
+    Promise.all([
+      db.video.aggregate({
+        where: { ...mine, status: "APPROVED", trackEndsAt: { lte: now } },
+        _sum: { views: true },
+      }),
+      db.videoLedger.aggregate({
+        where: { blogger: { agentId: id }, status: "APPROVED", trackEndsAt: { lte: now } },
+        _sum: { payableViews: true },
+      }),
+    ]).then(([v, l]) => (v._sum.views ?? 0) + (l._sum.payableViews ?? 0)),
   ]);
   return {
     role: "agent" as const,
+    views: viewAgg,
     name: a.name,
     lang: a.lang,
     balance,
@@ -572,9 +585,8 @@ export async function agentData(id: string) {
       reason: v.rejectReason,
       blogger: v.blogger.name,
       ...timeline(v, now),
-      // Final (eligible) views and payment exist only after the 168 hours AND after the admin entered the payable views
-      eligibleViews:
-        trackState(v, now) === "COMPLETED" && v.viewsEdited ? v.views : null,
+      // No views per video (only the dashboard total). Payment exists only after the 168 hours AND after the admin entered the payable views
+      payable: trackState(v, now) === "COMPLETED" && v.viewsEdited,
       payment:
         trackState(v, now) === "COMPLETED" && v.viewsEdited
           ? num(v.earnings)
